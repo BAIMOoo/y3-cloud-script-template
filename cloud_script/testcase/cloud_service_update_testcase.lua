@@ -179,21 +179,52 @@ local function get_redis_client(player_index)
 	return client
 end
 
+-- 地图全局存档（Redis）跨房间共享，而 role_id 仅在当前房间槽位内有效；
+-- 按玩家隔离 Redis key 时必须使用 _playerjoin 下发的账号级唯一 ID（plat_aid）。
+local plat_aid_by_role = {}
+
+local function parse_plat_aid(payload)
+	if type(payload) ~= "string" or payload == "" then
+		return nil
+	end
+
+	local ok, data = pcall(cjson.decode, payload)
+	if not ok or type(data) ~= "table" then
+		return nil
+	end
+
+	local aid = data.plat_aid
+	if type(aid) == "string" then
+		if aid:match("^%s*$") then
+			return nil
+		end
+		return aid
+	end
+	if type(aid) == "number" and aid == aid and aid ~= math.huge and aid ~= -math.huge then
+		return math.type(aid) == "integer" and tostring(aid) or string.format("%.0f", aid)
+	end
+	return nil
+end
+
 local function redis_key(player_index, suffix)
-	return string.format("cloud_script_test:%s:%s", tostring(player_index), suffix)
+	local plat_aid = plat_aid_by_role[player_index]
+	if not plat_aid then
+		return nil
+	end
+	return string.format("cloud_script_test:plat_aid:%s:%s", plat_aid, suffix)
 end
 
 local incrby_init_state = {}
 local incrby_init_waiters = {}
 
-local function finish_incrby_initialization(player_index, success, message)
-	incrby_init_state[player_index] = success and true or nil
+local function finish_incrby_initialization(player_index, key, success, message)
+	incrby_init_state[key] = success and true or nil
 	if message then
 		report(player_index, message)
 	end
 
-	local waiters = incrby_init_waiters[player_index]
-	incrby_init_waiters[player_index] = nil
+	local waiters = incrby_init_waiters[key]
+	incrby_init_waiters[key] = nil
 	if not waiters then return end
 	for _, callback in ipairs(waiters) do
 		local callback_ok, callback_error = pcall(callback, success)
@@ -203,36 +234,46 @@ local function finish_incrby_initialization(player_index, success, message)
 	end
 end
 
-local function ensure_incrby_initialized(player_index, callback)
-	if incrby_init_state[player_index] == true then
+local function ensure_incrby_initialized(player_index, key, callback)
+	if not key then
+		if callback then
+			local callback_ok, callback_error = pcall(callback, false)
+			if not callback_ok then
+				report(player_index, "redis IncrBy waiter failed: " .. short_value(callback_error))
+			end
+		end
+		return
+	end
+
+	if incrby_init_state[key] == true then
 		if callback then callback(true) end
 		return
 	end
 
 	if callback then
-		local waiters = incrby_init_waiters[player_index]
+		local waiters = incrby_init_waiters[key]
 		if not waiters then
 			waiters = {}
-			incrby_init_waiters[player_index] = waiters
+			incrby_init_waiters[key] = waiters
 		end
 		waiters[#waiters + 1] = callback
 	end
 
-	if incrby_init_state[player_index] == "pending" then return end
-	incrby_init_state[player_index] = "pending"
+	if incrby_init_state[key] == "pending" then return end
+	incrby_init_state[key] = "pending"
 
 	local client = get_redis_client(player_index)
 	if not client then
-		finish_incrby_initialization(player_index, false, "redis IncrBy init failed: redis unavailable")
+		finish_incrby_initialization(player_index, key, false, "redis IncrBy init failed: redis unavailable")
 		return
 	end
 
-	local key = redis_key(player_index, "incrby")
 	local ok, err = pcall(function()
 		client:Get(key, function(get_ok, current_value)
 			if not get_ok then
 				finish_incrby_initialization(
 					player_index,
+					key,
 					false,
 					"redis IncrBy init Get failed: " .. short_value(current_value)
 				)
@@ -242,6 +283,7 @@ local function ensure_incrby_initialized(player_index, callback)
 			if current_value ~= nil then
 				finish_incrby_initialization(
 					player_index,
+					key,
 					true,
 					"redis IncrBy init existing value=" .. short_value(current_value)
 				)
@@ -251,6 +293,7 @@ local function ensure_incrby_initialized(player_index, callback)
 			client:Set(key, 100, function(set_ok, set_value)
 				finish_incrby_initialization(
 					player_index,
+					key,
 					set_ok,
 					string.format(
 						"redis IncrBy init missing key; Set=100 success=%s value=%s",
@@ -262,23 +305,35 @@ local function ensure_incrby_initialized(player_index, callback)
 		end)
 	end)
 	if not ok then
-		finish_incrby_initialization(player_index, false, "redis IncrBy init invocation failed: " .. short_value(err))
+		finish_incrby_initialization(player_index, key, false, "redis IncrBy init invocation failed: " .. short_value(err))
 	end
 end
 
-RegisterEvent("_playerjoin", function(_, player_index)
-	if player_index and player_index >= 0 then
-		ensure_incrby_initialized(player_index)
+RegisterEvent("_playerjoin", function(_, player_index, _, payload)
+	if not player_index or player_index < 0 then return end
+
+	local plat_aid = parse_plat_aid(payload)
+	if not plat_aid then
+		report(player_index, "redis init skipped: _playerjoin missing valid plat_aid payload=" .. short_value(payload))
+		return
 	end
+
+	plat_aid_by_role[player_index] = plat_aid
+	ensure_incrby_initialized(player_index, redis_key(player_index, "incrby"))
 end)
 
 RegisterEvent("RedisCallbackTest", function(event_id, player_id, event_name, evalue)
 	local player_index = get_player(player_id, evalue)
 	if not player_index then return end
 
+	local key = redis_key(player_index, "callback")
+	if not key then
+		report(player_index, "redis callback test skipped: player plat_aid unavailable (wait for _playerjoin)")
+		return
+	end
+
 	local client = get_redis_client(player_index)
 	if not client then return end
-	local key = redis_key(player_index, "callback")
 	report(player_index, "redis callback test start key=" .. key)
 
 	local ok, err = pcall(function()
@@ -304,9 +359,15 @@ RegisterEvent("RedisCoroutineTest", function(event_id, player_id, event_name, ev
 	local player_index = get_player(player_id, evalue)
 	if not player_index then return end
 
+	local key = redis_key(player_index, "coroutine")
+	if not key then
+		report(player_index, "redis coroutine test skipped: player plat_aid unavailable (wait for _playerjoin)")
+		return
+	end
+
 	local client = get_redis_client(player_index)
 	if not client then return end
-	local key = redis_key(player_index, "coroutine")
+	report(player_index, "redis coroutine test start key=" .. key)
 	local co = coroutine.create(function()
 		local set_ok, set_value = client:Set(key, 200)
 		report(player_index, string.format("redis coroutine Set success=%s value=%s", tostring(set_ok), short_value(set_value)))
@@ -325,9 +386,13 @@ RegisterEvent("RedisIncrByTest", function(event_id, player_id, event_name, evalu
 	if not player_index then return end
 
 	local key = redis_key(player_index, "incrby")
+	if not key then
+		report(player_index, "redis IncrBy test skipped: player plat_aid unavailable (wait for _playerjoin)")
+		return
+	end
 	report(player_index, "redis IncrBy test start key=" .. key)
 
-	ensure_incrby_initialized(player_index, function(initialized)
+	ensure_incrby_initialized(player_index, key, function(initialized)
 		if not initialized then
 			report(player_index, "redis IncrBy test skipped: key initialization failed")
 			return
